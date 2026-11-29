@@ -1,0 +1,141 @@
+name: deploy-ingestion
+
+# infra/ingestion.yaml と functions/metadata/ を CloudFormation スタック kb-ingestion に反映する
+#   cfn-lint（定義ミスを AWS に投げる前に止める）
+#   → 成果物バケットを用意（なければ作成）
+#   → aws cloudformation package（Lambda のコードを zip にしてアップロード）
+#   → aws cloudformation deploy
+#   → 失敗時は FAILED になったリソースと理由を表示
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - infra/ingestion.yaml
+      - functions/metadata/**
+      - .github/workflows/deploy-ingestion.yml
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-ingestion
+  cancel-in-progress: false
+
+env:
+  STACK_NAME: kb-ingestion
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-1' }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # AWS 側の準備（OIDC ロールと Variables）が終わるまでは push で動かさない
+    if: ${{ vars.AWS_ROLE_ARN != '' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check Lambda code compiles
+        run: python3 -m py_compile functions/metadata/app.py
+
+      - name: Lint CloudFormation template
+        run: |
+          pip install --quiet cfn-lint
+          set +e
+          cfn-lint infra/ingestion.yaml --regions "$AWS_REGION"
+          rc=$?
+          set -e
+          # 終了コードはビットの組み合わせ：2 = エラー、4 = 警告、8 = 情報。エラーのときだけ止める
+          if (( rc & 2 )); then echo "::error::cfn-lint でエラーが見つかりました"; exit 1; fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gh-deploy-ingestion-${{ github.run_id }}
+
+      - name: Ensure artifact bucket
+        id: artifacts
+        run: |
+          set -euo pipefail
+          account=$(aws sts get-caller-identity --query Account --output text)
+          bucket="kb-artifacts-${account}-${AWS_REGION}"
+          if ! aws s3api head-bucket --bucket "$bucket" 2>/dev/null; then
+            echo "成果物バケット $bucket を作成します"
+            aws s3api create-bucket --bucket "$bucket" \
+              --create-bucket-configuration LocationConstraint="$AWS_REGION"
+            aws s3api put-public-access-block --bucket "$bucket" \
+              --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+            # 古い zip は30日で消す
+            aws s3api put-bucket-lifecycle-configuration --bucket "$bucket" \
+              --lifecycle-configuration '{"Rules":[{"ID":"expire-old-artifacts","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":30}}]}'
+            aws s3api put-bucket-tagging --bucket "$bucket" --tagging 'TagSet=[{Key=Project,Value=kb-aws}]'
+          fi
+          echo "bucket=$bucket" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          aws cloudformation package \
+            --template-file infra/ingestion.yaml \
+            --s3-bucket "${{ steps.artifacts.outputs.bucket }}" \
+            --s3-prefix ingestion \
+            --output-template-file packaged.yaml
+
+      - name: Clean up a failed first creation
+        run: |
+          set -euo pipefail
+          status=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "NONE")
+          echo "current stack status: $status"
+          # 初回作成の失敗（ROLLBACK_COMPLETE）は更新できないので、消してから作り直す
+          if [ "$status" = "ROLLBACK_COMPLETE" ]; then
+            echo "::warning::前回の初回作成が失敗したスタックを削除してから作り直します"
+            aws cloudformation delete-stack --stack-name "$STACK_NAME"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+          fi
+
+      - name: Deploy
+        run: |
+          set -euo pipefail
+          params=(
+            "InferenceProfilePrefix=${{ vars.INFERENCE_PROFILE_PREFIX || 'jp' }}"
+            "MetadataModelId=${{ vars.METADATA_MODEL_ID || 'amazon.nova-2-lite-v1:0' }}"
+            "EmbeddingModelId=${{ vars.EMBEDDING_MODEL_ID || 'amazon.titan-embed-text-v2:0' }}"
+            "SyncScheduleState=${{ vars.SYNC_SCHEDULE_STATE || 'ENABLED' }}"
+          )
+          if ! aws cloudformation deploy \
+              --stack-name "$STACK_NAME" \
+              --template-file packaged.yaml \
+              --capabilities CAPABILITY_NAMED_IAM \
+              --no-fail-on-empty-changeset \
+              --parameter-overrides "${params[@]}" \
+              --tags Project=kb-aws; then
+            echo "::group::FAILED になったリソース（新しい順）"
+            aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
+              --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[Timestamp, LogicalResourceId, ResourceStatus, ResourceStatusReason]" \
+              --output table | head -n 60
+            echo "::endgroup::"
+            echo "::error::デプロイに失敗しました。上の表の ResourceStatusReason を確認してください（初回作成の失敗なら、再実行時に自動で削除してから作り直します）"
+            exit 1
+          fi
+
+      - name: Show outputs
+        run: |
+          set -euo pipefail
+          aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[].[OutputKey, OutputValue]" --output table | tee outputs.txt
+          kb=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='KnowledgeBaseId'].OutputValue" --output text)
+          if [ -z "$kb" ] || [ "$kb" = "None" ]; then
+            echo "::error::KnowledgeBaseId を取得できませんでした"; exit 1
+          fi
+          {
+            echo "## kb-ingestion"
+            echo '```'
+            cat outputs.txt
+            echo '```'
+            echo "次の手順：文書を \`hr/\` などのフォルダにアップロード → \`sync-kb\` を実行"
+          } >> "$GITHUB_STEP_SUMMARY"

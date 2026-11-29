@@ -1,0 +1,95 @@
+name: deploy-ui
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ui/**"
+      - ".github/workflows/deploy-ui.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # OIDC
+  contents: read
+
+concurrency:
+  group: deploy-ui
+  cancel-in-progress: false
+
+env:
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+  UI_BUCKET: ${{ vars.UI_BUCKET }}
+  UI_DISTRIBUTION_ID: ${{ vars.UI_DISTRIBUTION_ID }}
+  UI_ORIGIN: ${{ vars.UI_ORIGIN }}
+  COGNITO_DOMAIN: ${{ vars.COGNITO_DOMAIN }}
+  COGNITO_WEB_CLIENT_ID: ${{ vars.COGNITO_WEB_CLIENT_ID }}
+  QUERY_API_URL: ${{ vars.QUERY_API_URL }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check variables
+        run: |
+          missing=0
+          for v in AWS_ACCOUNT_ID UI_BUCKET UI_DISTRIBUTION_ID UI_ORIGIN COGNITO_DOMAIN COGNITO_WEB_CLIENT_ID QUERY_API_URL; do
+            if [ -z "${!v}" ]; then echo "::error::GitHub Variable $v が未設定です"; missing=1; fi
+          done
+          case "$UI_ORIGIN" in https://*) ;; *) echo "::error::UI_ORIGIN は https:// で始めてください"; missing=1;; esac
+          case "$COGNITO_DOMAIN" in https://*) ;; *) echo "::error::COGNITO_DOMAIN は https:// で始めてください"; missing=1;; esac
+          exit $missing
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify account
+        run: |
+          actual=$(aws sts get-caller-identity --query Account --output text)
+          if [ "$actual" != "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::想定外のアカウント（$actual）です"; exit 1
+          fi
+
+      - name: Build dist（config.js を生成）
+        run: |
+          rm -rf dist && mkdir dist && cp -r ui/. dist/
+          origin="${UI_ORIGIN%/}"
+          domain="${COGNITO_DOMAIN%/}"
+          cat > dist/config.js <<EOF
+          window.KB_CONFIG = Object.freeze({
+            cognitoDomain: "${domain}",
+            clientId: "${COGNITO_WEB_CLIENT_ID}",
+            redirectUri: "${origin}/",
+            apiUrl: "${QUERY_API_URL}"
+          });
+          EOF
+          # CSP の connect-src（fetch してよい先）を API と Cognito のオリジンに限定する
+          api_origin=$(echo "$QUERY_API_URL" | sed -E 's#^(https://[^/]+).*#\1#')
+          sed -i "s#__CONNECT_SRC__#${api_origin} ${domain}#" dist/index.html
+          if grep -q "__CONNECT_SRC__" dist/index.html; then echo "::error::CSP の置き換えに失敗しました"; exit 1; fi
+          echo "### CSP（index.html の meta）" >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; grep -o 'connect-src [^;]*' dist/index.html; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "### 生成した config.js" >> "$GITHUB_STEP_SUMMARY"
+          { echo '```js'; cat dist/config.js; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to S3
+        run: |
+          # js / css は5分キャッシュ、index.html と config.js は毎回確認させる
+          aws s3 sync dist/ "s3://${UI_BUCKET}/" --delete \
+            --exclude "index.html" --exclude "config.js" \
+            --cache-control "public, max-age=300"
+          aws s3 cp dist/index.html "s3://${UI_BUCKET}/index.html" \
+            --cache-control "no-cache" --content-type "text/html; charset=utf-8"
+          aws s3 cp dist/config.js "s3://${UI_BUCKET}/config.js" \
+            --cache-control "no-cache" --content-type "text/javascript; charset=utf-8"
+
+      - name: Invalidate CloudFront
+        run: |
+          id=$(aws cloudfront create-invalidation --distribution-id "$UI_DISTRIBUTION_ID" \
+                 --paths "/*" --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$UI_DISTRIBUTION_ID" --id "$id"
+          echo "### デプロイ完了" >> "$GITHUB_STEP_SUMMARY"
+          echo "${UI_ORIGIN%/}/" >> "$GITHUB_STEP_SUMMARY"

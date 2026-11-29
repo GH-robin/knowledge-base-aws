@@ -1,0 +1,358 @@
+name: sync-kb
+
+# Azure版 deploy-search の run_indexer / search-test に相当する手動実行用ワークフロー
+#   ① 文書とサイドカー（.metadata.json）の対応を確認。backfill=true なら不足分を Lambda で作り直す（Azure版 7章 #7）
+#   ② KB の同期（StartIngestionJob）を実行し、結果の件数と失敗理由を表示
+#   ③ query を指定すると Retrieve を実行（部門で絞り込む / 絞り込まない を並べて比較）
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_sync:
+        description: KB の同期を実行する
+        type: boolean
+        default: true
+      backfill:
+        description: サイドカーがない文書（と llm_failed の文書）のメタデータを作り直す
+        type: boolean
+        default: false
+      query:
+        description: 検索テストの質問（空なら検索しない）
+        type: string
+        default: ""
+      department:
+        description: 検索テストの部門（自部門 + general で絞り込む）
+        type: string
+        default: hr
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: sync-kb
+  cancel-in-progress: false
+
+env:
+  STACK_NAME: kb-ingestion
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-1' }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gh-sync-kb-${{ github.run_id }}
+
+      - name: Resolve resource names
+        # 手作業で作ったリソースは GitHub Variables から、CloudFormation で作った場合はスタックの出力から読む
+        env:
+          V_KB_ID: ${{ vars.KB_ID }}
+          V_DS_ID: ${{ vars.KB_DATA_SOURCE_ID }}
+          V_BUCKET: ${{ vars.DOCS_BUCKET }}
+          V_TABLE: ${{ vars.SUMMARY_TABLE || 'kb-doc-summaries' }}
+          V_FUNCTION: ${{ vars.METADATA_FUNCTION || 'kb-metadata-generator' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$V_KB_ID" ]; then
+            echo "source: GitHub Variables"
+            KnowledgeBaseId="$V_KB_ID"; DataSourceId="$V_DS_ID"; DocsBucketName="$V_BUCKET"
+            SummaryTableName="$V_TABLE"; MetadataFunctionName="$V_FUNCTION"
+          else
+            echo "source: CloudFormation stack $STACK_NAME"
+            out() {
+              aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+                --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text 2>/dev/null || true
+            }
+            KnowledgeBaseId=$(out KnowledgeBaseId); DataSourceId=$(out DataSourceId); DocsBucketName=$(out DocsBucketName)
+            SummaryTableName=$(out SummaryTableName); MetadataFunctionName=$(out MetadataFunctionName)
+          fi
+          for k in KnowledgeBaseId DataSourceId DocsBucketName SummaryTableName MetadataFunctionName; do
+            v="${!k}"
+            if [ -z "$v" ] || [ "$v" = "None" ]; then
+              echo "::error::$k を取得できませんでした。Variables（KB_ID / KB_DATA_SOURCE_ID / DOCS_BUCKET）を確認してください"
+              exit 1
+            fi
+            echo "$k=$v" >> "$GITHUB_ENV"
+            echo "$k=$v"
+          done
+
+      - name: Install boto3
+        run: pip install --quiet boto3
+
+      - name: Sidecars / Sync / Retrieve
+        env:
+          RUN_SYNC: ${{ inputs.run_sync }}
+          BACKFILL: ${{ inputs.backfill }}
+          QUERY: ${{ inputs.query }}
+          DEPARTMENT: ${{ inputs.department }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, sys, time, urllib.parse
+          from collections import Counter
+          import boto3
+          from botocore.exceptions import ClientError
+
+          region = os.environ["AWS_REGION"]
+          kb_id = os.environ["KnowledgeBaseId"]
+          ds_id = os.environ["DataSourceId"]
+          bucket = os.environ["DocsBucketName"]
+          table_name = os.environ["SummaryTableName"]
+          fn_name = os.environ["MetadataFunctionName"]
+          run_sync = os.environ["RUN_SYNC"] == "true"
+          backfill = os.environ["BACKFILL"] == "true"
+          query = os.environ.get("QUERY", "").strip()
+          dept = os.environ.get("DEPARTMENT", "general").strip().lower()
+
+          s3 = boto3.client("s3", region_name=region)
+          lam = boto3.client("lambda", region_name=region)
+          agent = boto3.client("bedrock-agent", region_name=region)
+          runtime = boto3.client("bedrock-agent-runtime", region_name=region)
+          table = boto3.resource("dynamodb", region_name=region).Table(table_name)
+
+          SUFFIX = ".metadata.json"
+          summary_md = []
+          def md(line=""):
+              summary_md.append(line)
+          def fail(msg):
+              print(f"::error::{msg}")
+              flush_summary()
+              sys.exit(1)
+          def flush_summary():
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write("\n".join(summary_md) + "\n")
+
+          # ---------------------------------------------------------
+          # ① 文書とサイドカーの対応
+          # ---------------------------------------------------------
+          def list_keys():
+              keys = []
+              for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+                  keys += [o["Key"] for o in page.get("Contents", []) if not o["Key"].endswith("/")]
+              return keys
+
+          def scan_status():
+              items = {}
+              kwargs = {}
+              while True:
+                  r = table.scan(**kwargs)
+                  for it in r.get("Items", []):
+                      items[it["source_key"]] = it
+                  if "LastEvaluatedKey" not in r:
+                      return items
+                  kwargs["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+
+          keys = list_keys()
+          docs = [k for k in keys if not k.endswith(SUFFIX)]
+          sidecars = {k[: -len(SUFFIX)] for k in keys if k.endswith(SUFFIX)}
+          status = scan_status()
+          missing = [d for d in docs if d not in sidecars]
+          failed = [d for d in docs if status.get(d, {}).get("status") == "llm_failed"]
+
+          md("## ① 文書とメタデータ")
+          md("")
+          md(f"文書 {len(docs)} 件 / サイドカーあり {len(docs) - len(missing)} 件 / サイドカーなし {len(missing)} 件 / llm_failed {len(failed)} 件")
+          md("")
+          md("| 文書 | department | category | tags | status |")
+          md("|---|---|---|---|---|")
+          for d in sorted(docs):
+              it = status.get(d, {})
+              tags = ", ".join(it.get("tags", []) or [])
+              md(f"| `{d}` | {it.get('department', '-')} | {it.get('category', '-')} | {tags or '-'} | {it.get('status', '（未処理）')} |")
+          md("")
+          by_dept = Counter(status.get(d, {}).get("department", "（未処理）") for d in docs)
+          md("部門ごとの文書数：" + "、".join(f"{k} {v}件" for k, v in sorted(by_dept.items())))
+          if by_dept.get("general", 0) == 0:
+              md("")
+              md("> ⚠️ `general` の文書が0件です。`general` の利用者には何も検索されません（Azure版 Query編 7章 #4）")
+          md("")
+
+          if missing and not backfill:
+              print(f"::warning::サイドカーがない文書が {len(missing)} 件あります。backfill=true で作り直せます")
+
+          # ---------------------------------------------------------
+          # backfill：Lambda に S3 イベントと同じ形を渡して作り直す
+          # ---------------------------------------------------------
+          targets = sorted(set(missing) | set(failed)) if backfill else []
+          if targets:
+              print(f"backfill: {len(targets)} 件")
+              started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+              for d in targets:
+                  ev = {
+                      "force": True,
+                      "Records": [{
+                          "eventName": "ObjectCreated:Backfill",
+                          "s3": {"bucket": {"name": bucket}, "object": {"key": urllib.parse.quote_plus(d)}},
+                      }],
+                  }
+                  lam.invoke(FunctionName=fn_name, InvocationType="Event", Payload=json.dumps(ev).encode())
+              # サイドカーができるまで待つ（最大5分）
+              deadline = time.time() + 300
+              pending = set(targets)
+              while pending and time.time() < deadline:
+                  time.sleep(10)
+                  done = set()
+                  for d in pending:
+                      it = table.get_item(Key={"source_key": d}).get("Item")
+                      # 今回の backfill 以降に書かれた結果で、サイドカーもある
+                      if it and it.get("updated_at", "") >= started:
+                          try:
+                              s3.head_object(Bucket=bucket, Key=d + SUFFIX)
+                              done.add(d)
+                          except ClientError:
+                              pass
+                  pending -= done
+                  print(f"  waiting... 残り {len(pending)} 件")
+              md("### backfill")
+              md("")
+              md(f"対象 {len(targets)} 件 / 完了 {len(targets) - len(pending)} 件")
+              if pending:
+                  md("")
+                  md("未完了：" + "、".join(f"`{p}`" for p in sorted(pending)))
+                  print("::warning::backfill が時間内に終わらなかった文書があります。CloudWatch Logs の /aws/lambda/kb-metadata-generator を確認してください")
+              md("")
+
+          # ---------------------------------------------------------
+          # ② 同期
+          # ---------------------------------------------------------
+          def latest_job():
+              r = agent.list_ingestion_jobs(
+                  knowledgeBaseId=kb_id, dataSourceId=ds_id,
+                  sortBy={"attribute": "STARTED_AT", "order": "DESCENDING"}, maxResults=5)
+              jobs = r.get("ingestionJobSummaries", [])
+              return jobs[0] if jobs else None
+
+          def wait_job(job_id, limit=900):
+              deadline = time.time() + limit
+              while time.time() < deadline:
+                  job = agent.get_ingestion_job(knowledgeBaseId=kb_id, dataSourceId=ds_id, ingestionJobId=job_id)["ingestionJob"]
+                  if job["status"] in ("COMPLETE", "FAILED", "STOPPED"):
+                      return job
+                  print(f"  {job['status']} ...")
+                  time.sleep(10)
+              fail(f"同期 {job_id} が {limit} 秒以内に終わりませんでした")
+
+          if run_sync:
+              prev = latest_job()
+              if prev and prev["status"] in ("STARTING", "IN_PROGRESS", "STOPPING"):
+                  # スケジュール実行と重なった場合は、それを待ってから新しく実行する
+                  print(f"実行中の同期 {prev['ingestionJobId']} を待ちます")
+                  wait_job(prev["ingestionJobId"])
+              t0 = time.time()
+              job_id = agent.start_ingestion_job(knowledgeBaseId=kb_id, dataSourceId=ds_id)["ingestionJob"]["ingestionJobId"]
+              print(f"started: {job_id}")
+              job = wait_job(job_id)
+              st = job.get("statistics", {})
+              md("## ② 同期")
+              md("")
+              md(f"状態 **{job['status']}**（約 {time.time() - t0:.0f} 秒）")
+              md("")
+              md("| 項目 | 件数 |")
+              md("|---|---|")
+              for k, label in [
+                  ("numberOfDocumentsScanned", "走査した文書"),
+                  ("numberOfMetadataDocumentsScanned", "走査したサイドカー"),
+                  ("numberOfNewDocumentsIndexed", "新規に登録"),
+                  ("numberOfModifiedDocumentsIndexed", "更新して登録"),
+                  ("numberOfMetadataDocumentsModified", "メタデータのみ更新"),
+                  ("numberOfDocumentsDeleted", "削除"),
+                  ("numberOfDocumentsFailed", "**失敗**"),
+              ]:
+                  md(f"| {label} | {st.get(k, 0)} |")
+              reasons = job.get("failureReasons", [])
+              if reasons:
+                  md("")
+                  md("失敗理由：")
+                  for r in reasons[:20]:
+                      md(f"- {r}")
+              md("")
+              if job["status"] != "COMPLETE" or st.get("numberOfDocumentsFailed", 0) > 0:
+                  fail("同期に失敗した文書があります（上の失敗理由を確認）")
+
+          # ---------------------------------------------------------
+          # ③ 検索テスト
+          # ---------------------------------------------------------
+          if query:
+              if not re.fullmatch(r"[a-z0-9_-]{1,32}", dept):
+                  dept = "general"
+              if dept == "general":
+                  flt = {"equals": {"key": "department", "value": "general"}}
+              else:
+                  flt = {"orAll": [
+                      {"equals": {"key": "department", "value": dept}},
+                      {"equals": {"key": "department", "value": "general"}},
+                  ]}
+
+              def retrieve(with_filter):
+                  cfg = {"numberOfResults": 5}
+                  if with_filter:
+                      cfg["filter"] = flt
+                  t0 = time.time()
+                  r = runtime.retrieve(
+                      knowledgeBaseId=kb_id,
+                      retrievalQuery={"text": query},
+                      retrievalConfiguration={"vectorSearchConfiguration": cfg},
+                  )
+                  return r.get("retrievalResults", []), time.time() - t0
+
+              def source_key(res):
+                  # S3 Vectors の KB はメタデータに source-uri を返さないことがあるので location も見る
+                  uri = res.get("metadata", {}).get("x-amz-bedrock-kb-source-uri") \
+                      or res.get("location", {}).get("s3Location", {}).get("uri", "")
+                  return uri.split(f"s3://{bucket}/", 1)[-1]
+
+              def table_for(results):
+                  md("| # | score | 文書 | department | category | 本文（先頭80文字） |")
+                  md("|---|---|---|---|---|---|")
+                  for i, res in enumerate(results, 1):
+                      meta = res.get("metadata", {})
+                      key = source_key(res)
+                      text = re.sub(r"\s+", " ", res.get("content", {}).get("text", ""))[:80].replace("|", "\\|")
+                      md(f"| {i} | {res.get('score', 0):.4f} | `{key}` | {meta.get('department', '-')} | {meta.get('category', '-')} | {text} |")
+                  md("")
+
+              md("## ③ 検索テスト")
+              md("")
+              md(f"質問：**{query}**")
+              md("")
+              res_f, sec_f = retrieve(True)
+              scope = "general のみ" if dept == "general" else f"{dept} + general"
+              md(f"### 部門で絞り込み（{scope}）… {len(res_f)} 件 / {sec_f:.2f} 秒")
+              md("")
+              if res_f:
+                  table_for(res_f)
+              else:
+                  md("0件。ベクトル検索は通常何かしら返すので、**絞り込み後の母集団が空**の可能性が高い（その部門の文書がない / department が付いていない）")
+                  md("")
+              res_u, sec_u = retrieve(False)
+              md(f"### 絞り込みなし … {len(res_u)} 件 / {sec_u:.2f} 秒")
+              md("")
+              table_for(res_u)
+
+              # 要約（DynamoDB）の表示：Query 編で出典に付ける情報の確認
+              keys_hit = []
+              for res in res_f or res_u:
+                  k = source_key(res)
+                  if k and k not in keys_hit:
+                      keys_hit.append(k)
+              if keys_hit:
+                  md("### ヒットした文書の要約（DynamoDB）")
+                  md("")
+                  for k in keys_hit:
+                      it = table.get_item(Key={"source_key": k}).get("Item") or {}
+                      md(f"- `{k}`：{it.get('summary') or '（要約なし）'}")
+                  md("")
+
+          flush_summary()
+          print("done")
+          PY
+    
+      - name: Invalidate answer cache
+        if: success()
+        run: |
+          aws ssm put-parameter --name /kb/cache-version --type String --overwrite \
+            --value "sync-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}"

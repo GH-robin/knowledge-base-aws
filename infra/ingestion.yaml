@@ -1,0 +1,376 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  kb-aws Ingestion Pipeline - S3 (documents) -> metadata Lambda (Nova 2 Lite)
+  -> .metadata.json + DynamoDB (summary) -> Bedrock Knowledge Base -> S3 Vectors
+
+# ------------------------------------------------------------------
+# デプロイは .github/workflows/deploy-ingestion.yml から
+#   aws cloudformation package（Lambda のコードを zip にして S3 へ）
+#   aws cloudformation deploy  （CAPABILITY_NAMED_IAM）
+# IAM ロール名はすべて "kb-" で始める（デプロイ用ロールの PassRole 範囲に合わせる）
+# ------------------------------------------------------------------
+
+Parameters:
+  EmbeddingModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+    Description: 埋め込みモデル（東京リージョン内で直接提供されているもの）
+  EmbeddingDimensions:
+    Type: Number
+    Default: 1024
+    AllowedValues: [256, 512, 1024]
+  MetadataModelId:
+    Type: String
+    Default: amazon.nova-2-lite-v1:0
+    Description: メタデータ生成モデル（推論プロファイルの接頭辞を除いた ID）
+  InferenceProfilePrefix:
+    Type: String
+    Default: jp
+    AllowedValues: [jp, apac, global]
+    Description: jp = 日本国内に閉じた推論（global より約10%高い）
+  ChunkMaxTokens:
+    Type: Number
+    Default: 512
+  ChunkOverlapPercentage:
+    Type: Number
+    Default: 20
+  SyncScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: 2時間ごとの自動同期（Azure版の Indexer スケジュール相当）
+
+Resources:
+  # ================================================================
+  # 文書バケット
+  #   通知先 Lambda と相互参照になるため、名前は固定の文字列で組み立てる
+  # ================================================================
+  DocsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: MetadataFunctionInvokePermission
+    Properties:
+      BucketName: !Sub kb-docs-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        LambdaConfigurations:
+          # .metadata.json の除外は S3 の通知フィルタでは書けない（接尾辞の否定ができない）
+          # → Lambda の先頭で即終了させる
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt MetadataFunction.Arn
+          - Event: s3:ObjectRemoved:*
+            Function: !GetAtt MetadataFunction.Arn
+
+  DocsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DocsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !Sub arn:aws:s3:::kb-docs-${AWS::AccountId}-${AWS::Region}
+              - !Sub arn:aws:s3:::kb-docs-${AWS::AccountId}-${AWS::Region}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ================================================================
+  # S3 Vectors
+  # ================================================================
+  VectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    Properties:
+      VectorBucketName: !Sub kb-vectors-${AWS::AccountId}
+
+  VectorIndex:
+    Type: AWS::S3Vectors::Index
+    Properties:
+      VectorBucketArn: !GetAtt VectorBucket.VectorBucketArn
+      IndexName: kb-index
+      DataType: float32
+      Dimension: !Ref EmbeddingDimensions
+      DistanceMetric: cosine
+      # 作成後に変更不可。KB がチャンク本文を入れるキーは「絞り込みに使わない」側に置く
+      # （既定のまま＝絞り込み用だと 2KB 上限を超えて書き込みがすべて失敗する）
+      MetadataConfiguration:
+        NonFilterableMetadataKeys:
+          - AMAZON_BEDROCK_TEXT
+          - AMAZON_BEDROCK_METADATA
+
+  # ================================================================
+  # Knowledge Base
+  # ================================================================
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub kb-ingest-kb-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*
+      Policies:
+        - PolicyName: kb-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Embedding
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+              - Sid: ReadDocsBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::kb-docs-${AWS::AccountId}-${AWS::Region}
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: ReadDocsObjects
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::kb-docs-${AWS::AccountId}-${AWS::Region}/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: VectorIndex
+                Effect: Allow
+                Action:
+                  - s3vectors:PutVectors
+                  - s3vectors:GetVectors
+                  - s3vectors:DeleteVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:GetIndex
+                Resource: !GetAtt VectorIndex.IndexArn
+
+  KnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: kb-knowledge-base
+      Description: Internal knowledge base (AWS rebuild of the Azure version)
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+          EmbeddingModelConfiguration:
+            BedrockEmbeddingModelConfiguration:
+              Dimensions: !Ref EmbeddingDimensions
+              EmbeddingDataType: FLOAT32
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          IndexArn: !GetAtt VectorIndex.IndexArn
+
+  KnowledgeBaseDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      Name: kb-docs-s3
+      KnowledgeBaseId: !Ref KnowledgeBase
+      DataDeletionPolicy: DELETE
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !GetAtt DocsBucket.Arn
+      # Azure版の SplitSkill（2000文字 / 重なり500）に近い粒度から開始
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: FIXED_SIZE
+          FixedSizeChunkingConfiguration:
+            MaxTokens: !Ref ChunkMaxTokens
+            OverlapPercentage: !Ref ChunkOverlapPercentage
+
+  # ================================================================
+  # 要約の保存先（KB のメタデータは 1KB 上限なので日本語の要約は入れない）
+  # ================================================================
+  SummaryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: kb-doc-summaries
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: source_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: source_key
+          KeyType: HASH
+
+  # ================================================================
+  # メタデータ生成 Lambda
+  # ================================================================
+  MetadataFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub kb-ingest-metadata-fn-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: metadata-generator
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DocsObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub arn:aws:s3:::kb-docs-${AWS::AccountId}-${AWS::Region}/*
+              - Sid: DocsList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::kb-docs-${AWS::AccountId}-${AWS::Region}
+              - Sid: Summaries
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt SummaryTable.Arn
+              - Sid: InferenceProfile
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${InferenceProfilePrefix}.${MetadataModelId}
+              - Sid: FoundationModelBehindProfile
+                # 推論プロファイルの振り先（東京・大阪など）のモデル。global の場合はリージョンなしの ARN になる
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:aws:bedrock:*::foundation-model/${MetadataModelId}
+                Condition:
+                  StringLike:
+                    bedrock:InferenceProfileArn: !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${InferenceProfilePrefix}.${MetadataModelId}
+
+  MetadataFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/kb-metadata-generator
+      RetentionInDays: 14
+
+  MetadataFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: kb-metadata-generator
+      Description: Generate department/category/tags sidecar and summary for each uploaded document
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.handler
+      # aws cloudformation package がこのフォルダを zip にして S3 の参照に書き換える
+      Code: ../functions/metadata
+      Role: !GetAtt MetadataFunctionRole.Arn
+      MemorySize: 512
+      Timeout: 120
+      LoggingConfig:
+        LogGroup: !Ref MetadataFunctionLogGroup
+      Environment:
+        Variables:
+          SUMMARY_TABLE: !Ref SummaryTable
+          METADATA_MODEL_ID: !Sub ${InferenceProfilePrefix}.${MetadataModelId}
+          MAX_DOC_BYTES: "4500000"
+
+  # S3 の非同期呼び出しの再試行（既定2回）は残す。古いイベントは捨てる
+  MetadataFunctionEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref MetadataFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 3600
+
+  MetadataFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt MetadataFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:aws:s3:::kb-docs-${AWS::AccountId}-${AWS::Region}
+
+  # ================================================================
+  # 定期同期（2時間ごと）
+  #   Lambda からは同期を呼ばない（同期中にもう一度呼ぶと ConflictException）
+  # ================================================================
+  SyncSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub kb-ingest-scheduler-role-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start-ingestion
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: bedrock:StartIngestionJob
+                Resource: !GetAtt KnowledgeBase.KnowledgeBaseArn
+
+  SyncSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: kb-sync-every-2h
+      Description: Start Bedrock KB ingestion job every 2 hours
+      ScheduleExpression: rate(2 hours)
+      State: !Ref SyncScheduleState
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:bedrockagent:startIngestionJob
+        RoleArn: !GetAtt SyncSchedulerRole.Arn
+        Input: !Sub |
+          {"KnowledgeBaseId": "${KnowledgeBase}", "DataSourceId": "${KnowledgeBaseDataSource.DataSourceId}"}
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+
+Outputs:
+  DocsBucketName:
+    Value: !Ref DocsBucket
+  KnowledgeBaseId:
+    Value: !Ref KnowledgeBase
+  DataSourceId:
+    Value: !GetAtt KnowledgeBaseDataSource.DataSourceId
+  VectorBucketName:
+    Value: !Sub kb-vectors-${AWS::AccountId}
+  VectorIndexArn:
+    Value: !GetAtt VectorIndex.IndexArn
+  SummaryTableName:
+    Value: !Ref SummaryTable
+  MetadataFunctionName:
+    Value: !Ref MetadataFunction
+  MetadataModel:
+    Value: !Sub ${InferenceProfilePrefix}.${MetadataModelId}

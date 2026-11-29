@@ -1,0 +1,90 @@
+name: verify-login
+
+# 1) show-ids は AWS 不要。IAM ロールの信頼ポリシーに書く sub を確認する（Azure版 7章 #1）
+# 2) aws-login は OIDC → AssumeRole → 呼び出し元の確認 → Bedrock のモデルが呼べるかの確認
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  show-ids:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show repository IDs for the OIDC trust policy
+        run: |
+          {
+            echo "## OIDC の sub（信頼ポリシーの token.actions.githubusercontent.com:sub に書く値）"
+            echo ""
+            echo "| 項目 | 値 |"
+            echo "|---|---|"
+            echo "| owner | \`${{ github.repository_owner }}\` |"
+            echo "| owner_id | \`${{ github.repository_owner_id }}\` |"
+            echo "| repository | \`${{ github.event.repository.name }}\` |"
+            echo "| repository_id | \`${{ github.repository_id }}\` |"
+            echo ""
+            echo "数値 ID 入りの形式（2026-07-15 以降に作成したリポジトリの既定）:"
+            echo ""
+            echo "\`repo:${{ github.repository_owner }}@${{ github.repository_owner_id }}/${{ github.event.repository.name }}@${{ github.repository_id }}:ref:refs/heads/main\`"
+            echo ""
+            echo "旧形式（ログインに失敗したらこちらも試す）:"
+            echo ""
+            echo "\`repo:${{ github.repository }}:ref:refs/heads/main\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  aws-login:
+    runs-on: ubuntu-latest
+    if: ${{ vars.AWS_ROLE_ARN != '' }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-1' }}
+      METADATA_PROFILE: ${{ vars.INFERENCE_PROFILE_PREFIX || 'jp' }}.${{ vars.METADATA_MODEL_ID || 'amazon.nova-2-lite-v1:0' }}
+      EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL_ID || 'amazon.titan-embed-text-v2:0' }}
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gh-verify-${{ github.run_id }}
+
+      - name: Caller identity
+        run: |
+          set -euo pipefail
+          aws sts get-caller-identity --output table
+          account=$(aws sts get-caller-identity --query Account --output text)
+          if [ -n "${{ vars.AWS_ACCOUNT_ID }}" ] && [ "$account" != "${{ vars.AWS_ACCOUNT_ID }}" ]; then
+            echo "::error::AWS_ACCOUNT_ID（${{ vars.AWS_ACCOUNT_ID }}）と実際のアカウント（$account）が違います"
+            exit 1
+          fi
+
+      - name: List JP inference profiles
+        run: |
+          aws bedrock list-inference-profiles --type-equals SYSTEM_DEFINED \
+            --query "inferenceProfileSummaries[?starts_with(inferenceProfileId, 'jp.')].[inferenceProfileId, status]" \
+            --output table
+
+      - name: Smoke test - embedding model
+        run: |
+          set -euo pipefail
+          aws bedrock-runtime invoke-model \
+            --model-id "$EMBEDDING_MODEL" \
+            --cli-binary-format raw-in-base64-out \
+            --body '{"inputText":"有給休暇の申請方法","dimensions":1024,"normalize":true}' \
+            /tmp/embed.json > /dev/null
+          dims=$(jq '.embedding | length' /tmp/embed.json)
+          echo "embedding dims: $dims"
+          [ "$dims" = "1024" ] || { echo "::error::埋め込みの次元が 1024 ではありません"; exit 1; }
+
+      - name: Smoke test - metadata model (Converse)
+        run: |
+          set -euo pipefail
+          aws bedrock-runtime converse \
+            --model-id "$METADATA_PROFILE" \
+            --messages '[{"role":"user","content":[{"text":"「OK」とだけ答えてください。"}]}]' \
+            --inference-config '{"maxTokens":20,"temperature":0}' \
+            --query "{text: output.message.content[0].text, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens}" \
+            --output table
+          echo "model: $METADATA_PROFILE"

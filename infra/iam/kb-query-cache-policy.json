@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AnswerCacheIndex",
+      "Effect": "Allow",
+      "Action": ["s3vectors:QueryVectors", "s3vectors:GetVectors", "s3vectors:PutVectors"],
+      "Resource": "arn:aws:s3vectors:ap-northeast-1:<ACCOUNT_ID>:bucket/kb-vectors-<ACCOUNT_ID>/index/kb-answer-cache"
+    },
+    {
+      "Sid": "EmbedQuestion",
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": "arn:aws:bedrock:ap-northeast-1::foundation-model/amazon.titan-embed-text-v2:0"
+    },
+    {
+      "Sid": "CacheVersion",
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:ap-northeast-1:<ACCOUNT_ID>:parameter/kb/cache-version"
+    }
+  ]
+}

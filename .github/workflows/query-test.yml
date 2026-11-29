@@ -1,0 +1,74 @@
+name: query-test
+
+# フェーズ1：Query Lambda（kb-query）を直接呼び出して評価する
+#   - 質問ファイル × モデルの組み合わせで回答・引用・トークン・時間を比較
+#   - 不正な部門 / 空の質問 / 許可外のモデル / クレームなし の安全性チェック
+# 直接呼び出しは「部門を自由に指定できる評価用の経路」（呼べるのは role-github-deploy だけ）
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "比較するモデル（カンマ区切り。Lambda の ALLOWED_MODEL_IDS に含まれるもの）"
+        default: "jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+      question:
+        description: "1問だけ試す場合の質問（空なら eval/phase0-questions.json の全問）"
+        default: ""
+      department:
+        description: "1問だけ試す場合の部門"
+        default: "hr"
+      include_context:
+        description: "検索したチャンクの本文も表示する"
+        type: boolean
+        default: false
+      escalate:
+        description: "エスカレーションを有効にする（false で最初のモデルだけ = 比較用）"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: query-test
+  cancel-in-progress: false
+
+jobs:
+  query-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install boto3
+        run: pip install --quiet --upgrade boto3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Guard - account and function name
+        run: |
+          acct=$(aws sts get-caller-identity --query Account --output text)
+          if [ -z "$acct" ] || [ "$acct" != "${{ vars.AWS_ACCOUNT_ID }}" ]; then
+            echo "::error::想定外のアカウントです（got: '${acct}'）"; exit 1
+          fi
+          if [ -z "${{ vars.QUERY_FUNCTION }}" ]; then
+            echo "::error::GitHub Variables の QUERY_FUNCTION が未設定です"; exit 1
+          fi
+
+      - name: Run query test
+        env:
+          FUNCTION_NAME: ${{ vars.QUERY_FUNCTION }}
+          MODELS: ${{ inputs.models }}
+          QUESTION: ${{ inputs.question }}
+          DEPARTMENT: ${{ inputs.department }}
+          INCLUDE_CONTEXT: ${{ inputs.include_context }}
+          ESCALATE: ${{ inputs.escalate }}
+        run: python scripts/query_test.py

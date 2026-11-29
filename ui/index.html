@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <!-- CSP は CloudFront の Free プランでは Custom のレスポンスヘッダーポリシーが使えないため、meta で指定する。
+       __CONNECT_SRC__ は deploy-ui ワークフローが GitHub Variables から置き換える。
+       meta の CSP では frame-ancestors が効かないので、埋め込み防止は SecurityHeadersPolicy の X-Frame-Options に任せる -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src __CONNECT_SRC__; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>社内ナレッジベース</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <!-- config.js は deploy-ui ワークフローが GitHub Variables から生成する（リポジトリには置かない） -->
+  <script src="config.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>社内ナレッジベース</h1>
+    <div id="user-box" class="user-box" hidden>
+      <span id="user-name"></span>
+      <span id="user-groups" class="groups" title="表示用。検索の絞り込みは API 側がトークンから決める"></span>
+      <button id="logout-btn" type="button" class="secondary">ログアウト</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="notice" class="notice" role="alert" hidden></div>
+
+    <section id="login-view" class="card" hidden>
+      <p>社内文書から、引用付きで回答します。利用するにはサインインしてください。</p>
+      <button id="login-btn" type="button">サインイン</button>
+    </section>
+
+    <section id="chat-view" hidden>
+      <ol id="messages" class="messages" aria-live="polite"></ol>
+
+      <form id="ask-form" class="ask-form">
+        <label for="question" class="visually-hidden">質問</label>
+        <textarea id="question" rows="3" maxlength="1000"
+                  placeholder="例：有給休暇は何日もらえますか？（Ctrl / ⌘ + Enter で送信）"></textarea>
+        <div class="form-row">
+          <span id="char-count" class="muted">0 / 1000</span>
+          <button id="send-btn" type="submit">送信</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

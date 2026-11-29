@@ -1,0 +1,94 @@
+{
+  "_note": "expect_source は S3 キーの一部、expect_regex は答えのチャンクの本文に含まれるはずの表現（大文字小文字は無視）。expect_source がない質問は答えがない質問（search-eval は1位のスコアだけ記録、query-test は [NO_ANSWER] になれば正解）。 answer_must_match は回答の本文に含まれるべき表現（境界値などの簡易チェック）。 answer_must_not_match は回答に含まれてはいけない表現（過去に出た誤りの再発チェック）。",
+  "questions": [
+    {
+      "id": "leave-days-ja",
+      "question": "有給休暇は何日もらえますか？",
+      "department": "hr",
+      "expect_source": "hr/leavepolicy.pdf",
+      "expect_regex": "15 days",
+      "answer_must_not_match": "15日以降|15日を過ぎて|15日[（(]月0\\.75",
+      "answer_must_match": "1\\.25"
+    },
+    {
+      "id": "leave-days-en",
+      "question": "How many days of privilege leave do I get per year?",
+      "department": "hr",
+      "expect_source": "hr/leavepolicy.pdf",
+      "expect_regex": "15 days",
+      "answer_must_not_match": "15日以降|15日を過ぎて|15日[（(]月0\\.75",
+      "answer_must_match": "1\\.25"
+    },
+    {
+      "id": "maternity-ja",
+      "question": "産休はどれくらい取れますか？",
+      "department": "hr",
+      "expect_source": "hr/leavepolicy.pdf",
+      "expect_regex": "26\\s*(calendar\\s*)?weeks|182"
+    },
+    {
+      "id": "meeting-room-ja",
+      "question": "会議室は何時間まで予約できますか？",
+      "department": "general",
+      "expect_source": "general-office-guide.md",
+      "expect_regex": "3\\s*時間|3\\s*hours|three hours"
+    },
+    {
+      "id": "wifi-ja",
+      "question": "社内Wi-Fiにつなぐには？",
+      "department": "it",
+      "expect_source": "it/WiFi manual",
+      "expect_regex": "SSID"
+    },
+    {
+      "id": "helpdesk-from-hr",
+      "question": "ヘルプデスクの連絡先は？",
+      "department": "hr",
+      "expect_source": "general-office-guide.md",
+      "expect_regex": "ヘルプデスク|helpdesk|help desk"
+    },
+    {
+      "id": "expense-cutoff",
+      "question": "経費精算の締め日はいつですか？",
+      "department": "hr",
+      "expect_source": "general-office-guide.md",
+      "expect_regex": "経費精算"
+    },
+    {
+      "id": "boundary-join-15th",
+      "question": "15日に入社したら、有給休暇は入社した月からもらえますか？",
+      "department": "hr",
+      "expect_source": "hr/leavepolicy.pdf",
+      "expect_regex": "15th",
+      "answer_must_match": "はい|入社した月から|初月から|入社月から",
+      "answer_must_not_match": "15日以降|15日を過ぎて"
+    },
+    {
+      "id": "boundary-join-16th",
+      "question": "16日に入社したら、有給休暇はいつから付与されますか？",
+      "department": "hr",
+      "expect_source": "hr/leavepolicy.pdf",
+      "expect_regex": "16th",
+      "answer_must_match": "翌月",
+      "answer_must_not_match": "15日以降|15日を過ぎて"
+    },
+    {
+      "id": "maternity-occasions",
+      "question": "産休は何回まで取れますか？",
+      "department": "hr",
+      "expect_source": "hr/leavepolicy.pdf",
+      "expect_regex": "two such occasions",
+      "answer_must_match": "2回|二回|2度"
+    },
+    {
+      "id": "no-answer-travel",
+      "question": "出張の日当はいくらですか？",
+      "department": "hr"
+    },
+    {
+      "id": "no-answer-leave-from-it",
+      "question": "有給休暇は何日もらえますか？",
+      "department": "it"
+    }
+  ]
+}

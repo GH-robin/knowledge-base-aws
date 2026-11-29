@@ -1,0 +1,116 @@
+name: search-eval
+
+# フェーズ0：Query Pipeline を作る前の事前確認
+#   model-check : 回答モデル（Haiku 5.5 / 4.5 / Sonnet 5.5）とリランカーを実際に呼べるか
+#   search-eval : 答えのチャンクが上位何位に来るか（リランクなし / Amazon Rerank / Cohere Rerank）
+# どちらも新しい AWS リソースは作らない（既存の KB を読むだけ）
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_model_check:
+        description: "モデルとリランカーの疎通確認も行う"
+        type: boolean
+        default: true
+      haiku55_model_id:
+        description: "Haiku 5.5 の推論プロファイル ID"
+        default: "jp.anthropic.claude-haiku-5-5"
+      haiku45_model_id:
+        description: "Haiku 4.5 の推論プロファイル ID（比較用）"
+        default: "jp.anthropic.claude-haiku-4-5-20251001-v1:0"
+      sonnet_model_id:
+        description: "Sonnet 5.5 の推論プロファイル ID（エスカレーション先）"
+        default: "jp.anthropic.claude-sonnet-5-5"
+      candidates:
+        description: "1回の検索で取る件数（順位の計測範囲）"
+        default: "20"
+      show_snippets:
+        description: "質問ごとに上位5チャンクの冒頭を表示する（正規表現の調整用）"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: search-eval
+  cancel-in-progress: false
+
+env:
+  RERANK_MODELS: "amazon.rerank-v1:0,cohere.rerank-v3-5:0"
+
+jobs:
+  model-check:
+    if: ${{ inputs.run_model_check }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install boto3
+        run: pip install --quiet --upgrade boto3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Guard - account
+        run: |
+          acct=$(aws sts get-caller-identity --query Account --output text)
+          if [ -z "$acct" ] || [ "$acct" != "${{ vars.AWS_ACCOUNT_ID }}" ]; then
+            echo "::error::想定外のアカウントです（got: '${acct}'）"; exit 1
+          fi
+
+      - name: Check chat models and rerankers
+        env:
+          CHAT_MODELS: "${{ inputs.haiku55_model_id }},${{ inputs.haiku45_model_id }},${{ inputs.sonnet_model_id }}"
+        run: python scripts/model_check.py
+
+  search-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install boto3
+        run: pip install --quiet --upgrade boto3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Guard - account and KB_ID
+        run: |
+          acct=$(aws sts get-caller-identity --query Account --output text)
+          if [ -z "$acct" ] || [ "$acct" != "${{ vars.AWS_ACCOUNT_ID }}" ]; then
+            echo "::error::想定外のアカウントです（got: '${acct}'）"; exit 1
+          fi
+          if [ -z "${{ vars.KB_ID }}" ]; then
+            echo "::error::GitHub Variables の KB_ID が未設定です"; exit 1
+          fi
+
+      - name: Evaluate retrieval
+        env:
+          KB_ID: ${{ vars.KB_ID }}
+          CANDIDATES: ${{ inputs.candidates }}
+          SHOW_SNIPPETS: ${{ inputs.show_snippets }}
+        run: python scripts/search_eval.py eval/phase0-questions.json results.json
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-eval-results
+          path: results.json
+          if-no-files-found: ignore
