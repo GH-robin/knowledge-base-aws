@@ -1,148 +1,134 @@
-# knowledge-base-aws
+# Technical PoC: Internal Knowledge Q&A on AWS with Department-Level Access Control
 
-An internal-knowledge RAG system on AWS that answers employee questions with citations, limited to the documents of the user's own department. It is a redesign of [knowledge-base-azure](https://github.com/GH-robin/knowledge-base-azure) for AWS, and has **no always-on compute at any layer**: ingestion, query and UI all scale to zero.
+This technical PoC tests **whether employees can get cited answers from internal documents, limited to what their department is allowed to see, without any always-on compute**. It is a working RAG implementation on Amazon Bedrock, covering document ingestion, retrieval, answer generation, a web UI, evaluation, and security testing.
 
-The guiding rule was **measure before adding**. Reranking, model escalation and semantic caching were each tested before being adopted. All three were dropped or narrowed, and the numbers below explain why.
+The guiding rule was **measure before adding**: reranking, model escalation and semantic caching were each measured, then dropped or narrowed.
 
-> Personal project, built October–November 2026 with the AWS console, CloudShell and GitHub Actions only (no local tooling).
-
----
-
-## Highlights
-
-| | |
+| Item | Details |
 |---|---|
-| **Cost** | Fixed cost is S3 and S3 Vectors storage only. The UI is served from the CloudFront flat-rate Free plan ($0). A typical answer costs ~$0.004 with Claude Haiku 4.5. |
-| **Security** | Departments come only from Cognito groups, which only admins can change. Defence in depth: JWT authorizer → `token_use` check in Lambda → resource policy with no Function URL. 10 API cases and 16 browser cases (spoofing, tampering, ID token, XSS, CSP, CORS) all pass. |
-| **Evidence-based design** | Reranking: no gain (MRR 1.00 without it). Escalation to a larger model: +39% cost, 0 answers improved. Semantic cache: paraphrases and different-answer questions overlap in distance, so the cache only matches near-identical wording (0.01) and requires exact department, version and number matches. |
-| **Japan data residency** | All inference runs through `jp.` cross-region inference profiles, so it stays in Tokyo and Osaka. |
+| Positioning | Technical PoC: feasibility check and demo implementation for a specific set of problems. A personal project, not a client engagement |
+| Technologies | Amazon Bedrock (Knowledge Bases, Converse API, Claude, Titan Embeddings, Nova), S3 Vectors, Lambda, API Gateway, Cognito, DynamoDB, CloudFront, GitHub Actions (OIDC), Python, vanilla JavaScript |
+| Scope | Implemented: ingestion, query, web UI, evaluation scripts, security tests. Partial: infrastructure as code (ingestion template only; resources were built in the console) |
 
----
+## Problems addressed (assumed scenario)
+
+| Assumed problem | Approach | Result in this PoC |
+|---|---|---|
+| Employees spend time searching documents or asking the owning department | Natural-language Q&A with cited sources | Working end to end, from sign-in to cited answer |
+| AI may reveal another department's documents | Filter retrieval by department, taken only from verified token claims | Spoofing and token tampering tests did not get through |
+| Plausible but wrong answers, especially on numbers and date boundaries | Answer only from retrieved text, require citations, state when no answer is found, pin past errors as regression checks | Known errors are detected by rerunning the question set |
+| Fixed cost is hard to justify for a low-traffic internal tool | Serverless services only | No always-on compute; about $0.004 per typical answer |
+| Japanese questions against English documents | Vector search with a multilingual embedding model | Answer passage ranked first in 6 of 6 test questions |
+| Inference must stay in Japan | Japan cross-region inference profiles | LLM inference stays in Tokyo and Osaka |
 
 ## Architecture
 
 ```mermaid
 flowchart TB
     browser["Browser SPA (vanilla JS)<br/>token kept in memory only"] -->|"static files"| cf["CloudFront (OAC, Free plan)"] --> s3ui["S3 (private)"]
-    browser -->|"Hosted UI, auth code + PKCE"| cognito["Cognito User Pool (Lite)<br/>groups = departments"]
-    browser -->|"POST /ask, Bearer access token"| api["API Gateway HTTP API<br/>JWT authorizer, CORS, throttling"]
-    api --> fn["Query Lambda (arm64)<br/>reserved concurrency 5"]
+    browser -->|"Hosted UI, auth code + PKCE"| cognito["Cognito User Pool<br/>groups = departments"]
+    browser -->|"question + access token"| api["API Gateway HTTP API<br/>JWT authorizer, CORS, throttling"]
+    api --> fn["Query Lambda<br/>reserved concurrency 5"]
 
     fn -->|"in parallel"| cache["Answer cache<br/>S3 Vectors"]
-    fn -->|"Retrieve k=5<br/>own dept + general"| kb["Bedrock Knowledge Base<br/>Titan V2 → S3 Vectors"]
-    fn -->|"Converse"| llm["Claude Haiku 4.5 (jp. profile)"]
+    fn -->|"top 5 chunks<br/>own department + general"| kb["Bedrock Knowledge Base<br/>Titan V2 and S3 Vectors"]
+    fn -->|"Converse"| llm["Claude Haiku 4.5"]
     fn -->|"document summaries"| ddb["DynamoDB"]
 
-    docs["S3 documents<br/>department folders"] -->|"ObjectCreated"| meta["Metadata Lambda<br/>Nova 2 Lite: category / tags / summary"]
-    meta -->|"sidecar .metadata.json (≤1 KB)"| docs
+    docs["S3 documents<br/>department folders"] -->|"upload event"| meta["Metadata Lambda<br/>Nova 2 Lite: category, tags, summary"]
+    meta -->|"metadata sidecar file"| docs
     meta -->|"Japanese summary"| ddb
     docs -->|"incremental sync"| kb
-
-    gh["GitHub Actions (OIDC → IAM role)"] -.->|"sync-kb, query-test, cache-test,<br/>search-eval, deploy-ui"| fn
 ```
 
-**Ingestion:** an upload triggers a Lambda that passes the raw document to Nova 2 Lite through the Converse API, so no parsing libraries are needed. Structured output comes from a forced tool call. `department` is taken from the folder name, never from the LLM. Filterable keys go into a sidecar file. The Japanese summary goes to DynamoDB, because KB metadata is limited to 1 KB and Japanese text takes 3 bytes per character.
+**Ingestion.** An upload triggers a Lambda that passes the raw document to Nova 2 Lite, so no parsing library is needed. The department comes from the folder name and is never decided by the model. Summaries are stored in DynamoDB because Knowledge Base metadata is limited to 1 KB.
 
-**Query:** API Gateway validates the Cognito access token. The Lambda reads the department from the verified claims and ignores the request body. It searches the answer cache and runs Retrieve (filtered to the user's department plus `general`) in parallel, then has Haiku 4.5 answer with citations. A `[NO_ANSWER]` marker and citation clean-up are handled in code, not left to the prompt.
+**Query.** API Gateway validates the access token. The Lambda reads the department from the verified claims and ignores any department sent in the request body. Cache lookup and retrieval run in parallel, then Claude answers with citations. Handling of unanswerable questions and citation cleanup is done in code, not left to the prompt.
 
----
+## Measured design decisions
 
-## Measured decisions
+### Retrieval: top 5, no reranker
 
-### Retrieval: k = 5, no reranker
-
-Measured on an answer-chunk rank test: 20 candidates, filtered to the user's department.
-
-| Method | Hit@5 | MRR | Avg. latency | Extra cost / query |
+| Method (6 questions, 20 candidates) | Hit@5 | MRR | Avg. latency | Extra cost per query |
 |---|---|---|---|---|
-| **No rerank** | 6/6 | **1.00** | **0.49 s** | 0 |
+| **No reranking** | 6/6 | **1.00** | **0.49 s** | 0 |
 | Amazon Rerank 1.0 | 6/6 | 1.00 | 0.80 s | +$0.001 |
 | Cohere Rerank 3.5 | 6/6 | 0.92 | 0.66 s | +$0.002 |
 
-S3 Vectors supports semantic search only (no hybrid search). It still ranked the answer chunk first for every question, including Japanese questions over English documents. `search-eval` is kept as a regression test for when the corpus grows.
+### Answer model: Claude Haiku 4.5
 
-### Answer model: Haiku 4.5 over Sonnet 4.6
+Haiku 4.5 and Sonnet 4.6 were equally faithful to the source document. Sonnet cost about 3 times more per answer ($0.0111 vs. $0.0036) and only added detail.
 
-Both models were equally faithful to the source PDF. Sonnet cost 3.1× more ($0.0111 vs $0.0036 per answer) and only added detail. Haiku 5.5 (about 1/10 of the cost) is wired up but waits on an account quota increase.
+### Model escalation: disabled
 
-### Escalation to a larger model: disabled
+Unanswered or uncited responses were retried with the larger model. Over 12 questions this fired twice, both on questions the documents could not answer. It improved nothing and added 39% to cost.
 
-The rule: when the small model returned `[NO_ANSWER]` or cited nothing despite having retrieved chunks, retry with Sonnet 4.6. Over 12 questions it fired twice, both on questions with no answer in the documents, and improved nothing at **+39% cost**. Precision errors never trigger it, because the small model *did* answer. The code is kept with the escalation model unset, so it can be re-enabled.
+### Semantic cache: near-identical wording only
 
-### Semantic cache: wording variants only
-
-| Should match? | Cosine distance | Question pair |
+| Same answer expected? | Cosine distance | Question pair (translated from Japanese) |
 |---|---|---|
-| yes | 0.083 | 会議室は何時間まで予約できますか？ ↔ 会議室の予約は最大何時間ですか？ |
-| **no** | **0.117** | 会議室は**何時間まで**予約できますか？ ↔ 会議室は**何日前から**予約できますか？ |
-| yes | 0.461 | 有給休暇は何日もらえますか？ ↔ 有給は年に何日ありますか？ |
-| **no** | **0.468** | **有給休暇**は何日もらえますか？ ↔ **病気休暇**は何日もらえますか？ |
+| Yes | 0.083 | "Up to how many hours can I book a meeting room?" / "What is the maximum booking time for a meeting room?" |
+| **No** | **0.117** | "**Up to how many hours** can I book a meeting room?" / "**How many days ahead** can I book a meeting room?" |
+| Yes | 0.461 | Two phrasings of "How many days of paid leave do I get?" |
+| **No** | **0.468** | "How many days of **paid leave**?" / "How many days of **sick leave**?" |
 
-Paraphrases and "similar but different answer" questions overlap completely, so a threshold that catches paraphrases returns wrong answers. The cache therefore:
+Paraphrases and different-answer questions overlap in distance, so a threshold loose enough to catch paraphrases returns wrong answers. The cache therefore:
 
-- matches only near-identical wording (distance ≤ 0.01)
-- requires exact matches on the department set, a version key (KB sync, model, prompt hash) and the numbers in the question
-- skips `[NO_ANSWER]` and uncited answers
-- runs in parallel with Retrieve
+- matches only near-identical wording (distance 0.01 or less)
+- requires the same departments, numbers in the question, and version of documents, model and prompt
+- never stores unanswered or uncited responses
 
-A hit returns in **~230 ms** versus ~1.5 s for a miss.
+A cache hit returns in about 230 ms, compared with about 1.5 s for a miss.
 
-### Cost ceilings
+### Cost ceiling: Lambda concurrency, not API throttling
 
-API Gateway throttling is best effort: at rate 1 / burst 3, 23 of 40 requests sent over 4 seconds still got through. The reliable limit on concurrent Bedrock calls is Lambda reserved concurrency (5). The UI shows 429 and 503 as different messages.
-
----
+API Gateway throttling is best effort: at rate 1 and burst 3, 23 of 40 requests sent over 4 seconds still passed. Lambda reserved concurrency is what reliably caps concurrent Bedrock calls.
 
 ## Security testing
 
-| Layer | What it stops | Verified |
+| Risk | Control | Verified behavior |
 |---|---|---|
-| JWT authorizer | Missing, tampered, expired or wrong-client tokens | 401 before Lambda is invoked |
-| Lambda `token_use` check | **ID tokens**: the authorizer accepts them because `aud` matches | 401 from Lambda |
-| Claims-only department, body ignored | Spoofing `department` / `model_id` in the request | Department and model unchanged |
-| Resource policy, no Function URL | Bypassing API Gateway | No direct endpoint exists |
-| Department input check | Filter-expression injection | Anything outside `[a-z0-9_-]` is dropped |
-| UI: memory-only token, PKCE, `state` check | Token theft from storage, code interception | Local and session storage empty, `code` stripped from the URL |
-| UI: DOM-built rendering, CSP `connect-src` limited to API + Cognito | XSS via model output (indirect prompt injection) | `<img onerror>` rendered as text, outbound `fetch` blocked |
-| CORS restricted to the CloudFront origin | Use from other sites' JavaScript | Preflight rejected for other origins |
+| Missing, tampered, expired or wrong-client token | JWT authorizer | Rejected before the Lambda runs |
+| ID token used instead of access token | Token type check in the Lambda | Rejected |
+| Department or model spoofed in the request | Values taken from claims and server settings | Request values ignored |
+| Bypassing API Gateway | No Lambda Function URL | No direct public endpoint |
+| Filter injection through group names | Character allowlist | Invalid values dropped |
+| Token theft | Memory-only token, PKCE, state check | Nothing left in browser storage |
+| Script injection through model output | Text-only rendering, Content Security Policy | Markup shown as plain text, outbound requests blocked |
+| Calls from other websites | CORS limited to the UI origin | Preflight rejected |
 
-Also confirmed: **logout does not revoke issued access tokens**, because the authorizer only checks the signature and `exp`. Tokens are therefore kept in memory only, expire after 60 minutes and have no refresh token.
+Logout does not revoke an access token that has already been issued. The token is therefore kept in memory only, expires after 60 minutes, and has no refresh token in use.
 
----
+A separate direct-invocation path, restricted by IAM, lets the evaluation scripts choose the department.
 
-## Repository layout
+## Evaluation and regression testing
 
-```
-.github/workflows/  verify-login, sync-kb, search-eval, query-test, cache-test, deploy-ui,
-                    deploy-ingestion (CloudFormation; disabled while resources are console-built)
-functions/metadata/ ingestion Lambda (pasted into the console)
-functions/query/    query Lambda
-ui/                 index.html (CSP meta), app.js (PKCE, safe rendering), style.css
-scripts/            search_eval, query_test, cache_eval/cache_test, api_test, cognito_token
-eval/               phase0-questions.json (with answer_must_match / must_not_match), cache-pairs.json
-infra/              IAM policies, ingestion.yaml (CloudFormation for later codification)
-```
+- Retrieval rank, answers, citations, cache behavior and API security are each checked by a script
+- Every factual error found is added to the question set as a required or forbidden pattern
+- Changing one sentence of the prompt changed unrelated answers, even at temperature 0, so every prompt change rechecks every question
 
-Regression testing: every factual error found is pinned in the question set as a required pattern (for example `1\.25`) or a forbidden one (for example `15日以降`). Changing one sentence of the prompt changed unrelated answers, and this was reproducible at temperature 0, so every prompt change re-checks every question.
+## Design choices compared with an earlier Azure implementation
 
-## Azure vs AWS
-
-| | Azure | AWS |
+| Topic | Azure | AWS (this PoC) |
 |---|---|---|
-| Retrieval | Hybrid (JA/EN keyword fields + vectors) | Vectors only; answer chunk still ranked 1st |
-| Departments | Entra claims via APIM header overwrite | Cognito groups read from verified claims |
-| UI | Streamlit on Container Apps (scale to zero) | Static SPA on S3 + CloudFront ($0) |
-| Fixed cost | AI Search index storage + ACR Basic | S3 + S3 Vectors storage only |
-| Quality eval | `azure-ai-evaluation`, 21 questions × 3 runs | Rank metrics + regex regression; LLM judge is next |
+| Retrieval | Hybrid (keywords and vectors) | Vectors only, sufficient on the test set |
+| Departments | Entra ID claims passed on by API Management | Cognito groups read from verified claims |
+| UI | Streamlit on Container Apps | Static site on S3 and CloudFront |
+| Fixed cost | Search index and container registry | Storage only |
 
-## Lessons worth sharing
+## Lessons learned
 
-- **"Can I call this model?" has four layers:** listed in a region → authorized → **service quota above 0** → an actual call succeeds. A zero quota shows up as `AccessDeniedException`.
-- **Reranking inside Retrieve runs as the KB service role,** not the caller. The KB role needs `bedrock:Rerank`.
-- **The console default is not necessarily your design.** Bedrock now defaults to *Managed* Knowledge Base, which has no chunking or vector-store options and different pricing.
-- **Check settings that cannot be changed after creation before you create:** S3 Vectors non-filterable keys (put chunk text there, or every write fails), chunking strategy, and embedding model and dimension.
-- **Flat-rate plans gate features:** custom CloudFront response-header policies need the Business plan, so the CSP moved into a `<meta>` tag.
+- Being listed in a region does not mean a model can be called: authorization, a service quota above zero, and a real test call all need checking
+- Reranking inside Knowledge Base retrieval runs under the Knowledge Base role, not the caller's
+- Settings that cannot be changed later (vector index metadata keys, chunking, embedding model and dimensions) need checking before creation
+- Low-cost flat-rate plans can restrict features, which affected how the Content Security Policy was set
 
-## Status
+## Limitations and path to production
 
-Ingestion, query and UI are complete and verified. Next steps: switch to Haiku 5.5 once the quota is granted, add LLM-judged fact checking against the source, and codify everything in CloudFormation so the whole stack can be torn down at once.
+| Current limitation | Needed for production |
+|---|---|
+| Small evaluation set; results do not represent production accuracy | Larger set based on real employee questions |
+| Answer checks rely on patterns | Fact checking against the source, judged by a model |
+| Resources built in the console | Full infrastructure as code |
+| One question at a time, no conversation history | Follow-up question support |
+| Vector search only | Re-evaluate retrieval as the document set grows |
